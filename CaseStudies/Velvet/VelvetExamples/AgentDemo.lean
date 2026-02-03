@@ -30,10 +30,11 @@
                      and rebuild. If it passes with no sorry, the program is
                      fully verified. If not, iterate.
 
-  The key insight from Olive is that `hole!` desugars to `pure ()`, and since
-  `wp (pure ()) post = post ()`, the hole passes the postcondition through
-  unchanged. The "hole-ness" is entirely at the verification level: unsolved
-  proof goals after `loom_solve` *are* the obligations.
+  `hole!` desugars to `pure ()` — a no-op that doesn't modify any state.
+  When `prove_partial` tries to verify the method, `loom_solve` discharges
+  what it can, but the goals at hole sites remain unsolved (since `pure ()`
+  didn't actually compute anything). Those unsolved goals are exactly the
+  obligations — they tell the agent what each hole must accomplish.
 -/
 import CaseStudies.Velvet.Std
 import CaseStudies.Velvet.Hole
