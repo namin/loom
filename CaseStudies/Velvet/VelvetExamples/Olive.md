@@ -1,4 +1,4 @@
-# Olive: Agentic Programming with Velvet
+# [Olive](https://github.com/namin/olive): Agentic Programming with Velvet
 
 Olive adds partial programs with holes to Velvet. An agent sketches a program with `hole!` placeholders, probes for obligations via `prove_partial`, fills the holes guided by the tight conditions, and verifies the result with `prove_filled`.
 
