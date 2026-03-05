@@ -3,15 +3,13 @@
 
   Extends Olive (Hole.lean) with:
   • `commit!` syntax — labels a code choice with a commitment ID
-  • `prove_refine` command — like `prove_partial` but also checks whether
-    unsolved obligations are satisfiable or provably dead
-  • `report_obligations` tactic — enhanced obligation reporting with
-    realizability analysis: each obligation is tagged Live/Dead/Unknown
-
-  When an obligation is Dead (its precondition implies ¬postcondition),
-  the current commitments admit no verified completion — no code can fill
-  that hole. The reported obligation identifies which hypotheses (and thus
-  which earlier commitments) are responsible.
+  • `prove_refine` command — like `prove_partial` but with realizability
+    analysis: each unsolved obligation is checked for liveness/deadness,
+    and dead obligations trigger conflict extraction
+  • Conflict extraction — when an obligation is dead, identifies the
+    minimal subset of hypotheses responsible for the contradiction
+  • Nogood database — conflicts are accumulated across refinement attempts
+    and reported as reusable pruning knowledge
 -/
 import CaseStudies.Velvet.Hole
 
@@ -33,20 +31,29 @@ syntax "commit!" str "do" doSeq : doElem
 macro_rules
   | `(doElem| commit! $_desc do $body) => `(doElem| do $body)
 
-/-! ## Realizability analysis
+/-! ## Nogood database
 
-For each unsolved obligation after `loom_solve`, we check whether the obligation
-is satisfiable or provably dead.
-
-An obligation `{P₁, ..., Pₙ} hole {Q}` is **dead** if the preconditions already
-imply ¬Q — i.e., no code whatsoever can establish Q in this context.
-
-We check this by attempting to prove `False` from the hypotheses plus the goal.
-If the hypotheses already contain a contradiction with the goal's negation,
-the obligation is dead. Otherwise it's live or unknown.
+A nogood is a set of hypothesis names that jointly cause a contradiction.
+The database accumulates nogoods across `prove_refine` invocations within
+a section, providing reusable pruning knowledge.
 -/
 
-/-- Try to close a goal using SMT/omega/grind. Returns true if successful. -/
+/-- A conflict: the method name, obligation index, and the hypothesis names
+    that form the minimal conflicting set. -/
+structure Conflict where
+  methodName : Name
+  oblIdx     : Nat
+  hyps       : Array Name
+  target     : MessageData
+  deriving Inhabited
+
+/-- Nogood database. Currently uses IO.Ref for cross-command persistence.
+    TODO: proper environment extension for incremental builds. -/
+initialize nogoodDB : IO.Ref (Array Conflict) ← IO.mkRef #[]
+
+/-! ## Realizability analysis -/
+
+/-- Try to close a goal using omega/grind. Returns true if successful. -/
 private def trySolveGoal (g : MVarId) : TacticM Bool := do
   let saved ← saveState
   try
@@ -65,19 +72,15 @@ private def trySolveGoal (g : MVarId) : TacticM Bool := do
     saved.restore
     return false
 
-/-- Check if an obligation {hyps} hole {target} is dead.
-    We do this by checking if the hypotheses imply ¬target,
-    i.e., trying to prove `target → False` in the same local context. -/
-private def checkObligationDead (g : MVarId) : TacticM Bool := do
+/-- Try to prove (target → False) in a given local context.
+    Returns true if the hypotheses contradict the target. -/
+private def checkDeadInCtx (lctx : LocalContext) (linsts : LocalInstances)
+    (target : Expr) : TacticM Bool := do
   let saved ← saveState
   try
-    let target ← instantiateMVars (← g.getType)
-    let decl ← g.getDecl
-    -- Create a new goal: prove (target → False) in the same context
     let negTarget ← mkArrow target (mkConst ``False)
-    let negGoal ← mkFreshExprMVarAt decl.lctx decl.localInstances negTarget
-    let negMVarId := negGoal.mvarId!
-    let (_, bodyGoal) ← negMVarId.intro1P
+    let negGoal ← mkFreshExprMVarAt lctx linsts negTarget
+    let (_, bodyGoal) ← negGoal.mvarId!.intro1P
     setGoals [bodyGoal]
     let dead ← trySolveGoal bodyGoal
     saved.restore
@@ -86,13 +89,55 @@ private def checkObligationDead (g : MVarId) : TacticM Bool := do
     saved.restore
     return false
 
+/-- Check if an obligation is dead. -/
+private def checkObligationDead (g : MVarId) : TacticM Bool := do
+  let target ← instantiateMVars (← g.getType)
+  let decl ← g.getDecl
+  checkDeadInCtx decl.lctx decl.localInstances target
+
+/-- Extract a minimal conflict from a dead obligation.
+    Greedily removes hypotheses one at a time; if the obligation
+    remains dead without a hypothesis, that hypothesis is not needed.
+    The remaining hypotheses form an approximate minimal conflict.
+
+    We only consider non-type, non-auxiliary hypotheses (the semantic
+    ones like invariants, branch conditions, requires). -/
+private def extractConflict (g : MVarId) : TacticM (Array Name) := do
+  let target ← instantiateMVars (← g.getType)
+  let decl ← g.getDecl
+  -- Collect candidate hypotheses (non-aux, non-type)
+  let mut candidates : Array (FVarId × Name) := #[]
+  for ldecl in decl.lctx do
+    if ldecl.isAuxDecl then continue
+    let tp ← instantiateMVars ldecl.type
+    if tp.isSort then continue  -- skip type declarations
+    candidates := candidates.push (ldecl.fvarId, ldecl.userName)
+  -- Greedy minimization: try removing each candidate
+  let mut neededIds : Array FVarId := candidates.map Prod.fst
+  for (fid, _) in candidates do
+    let reduced := neededIds.filter (· != fid)
+    -- Build a fresh context with only the reduced set
+    let mut freshCtx : LocalContext := {}
+    for rid in reduced do
+      if let some rdecl := decl.lctx.find? rid then
+        freshCtx := freshCtx.addDecl rdecl
+    let stillDead ← checkDeadInCtx freshCtx #[] target
+    if stillDead then
+      neededIds := reduced
+  -- Map back to names
+  let mut names : Array Name := #[]
+  for fid in neededIds do
+    if let some ldecl := decl.lctx.find? fid then
+      names := names.push ldecl.userName
+  return names
+
 /-! ## `report_obligations` tactic
 
-Enhanced version of `report_and_sorry` that includes realizability analysis.
+Enhanced obligation reporting with realizability analysis and conflict extraction.
 Each obligation is tagged:
-  • ✓ LIVE  — the obligation appears satisfiable
-  • ✗ DEAD  — the precondition implies ¬postcondition; no filling can work
-  • ? UNKNOWN — could not determine
+  • [live]  — appears satisfiable
+  • [DEAD]  — precondition implies ¬postcondition; no filling can work
+    → conflict set is extracted and added to the nogood database
 -/
 
 elab "report_obligations" : tactic => do
@@ -100,29 +145,52 @@ elab "report_obligations" : tactic => do
   if goals.isEmpty then return
   let mut msgs : Array MessageData := #[]
   let mut deadCount : Nat := 0
+  let mut conflicts : Array Conflict := #[]
   let mut idx : Nat := 0
   for g in goals do
     let decl ← g.getDecl
     let target ← instantiateMVars decl.type
-    -- Collect non-auxiliary hypotheses
+    let fmtTarget ← ppExpr target
+    -- Collect non-auxiliary hypotheses for display
     let mut hyps : Array MessageData := #[]
     for ldecl in decl.lctx do
       if !ldecl.isAuxDecl then
         let tp ← instantiateMVars ldecl.type
         let fmtTp ← ppExpr tp
         hyps := hyps.push m!"{ldecl.userName} : {fmtTp}"
-    let fmtTarget ← ppExpr target
     let hypsMsg := MessageData.joinSep hyps.toList ", "
     -- Check realizability
     let isDead ← checkObligationDead g
-    let status := if isDead then "DEAD" else "live"
-    if isDead then deadCount := deadCount + 1
-    msgs := msgs.push m!"  [{status}] □{toString idx}: \{ {hypsMsg} } hole \{ {fmtTarget} }"
+    if isDead then
+      deadCount := deadCount + 1
+      -- Extract minimal conflict
+      let conflictHyps ← extractConflict g
+      let conflictNames := conflictHyps.map toString
+      let conflictMsg := MessageData.joinSep (conflictNames.toList.map (m!"{·}")) ", "
+      msgs := msgs.push m!"  [DEAD] □{toString idx}: \{ {hypsMsg} } hole \{ {fmtTarget} }"
+      msgs := msgs.push m!"    ⮑ conflict: \{ {conflictMsg} } ⊢ {fmtTarget} is unsatisfiable"
+      -- Get method name from context if available
+      let methodName := (← getDeclName?).getD `unknown
+      conflicts := conflicts.push {
+        methodName := methodName
+        oblIdx := idx
+        hyps := conflictHyps
+        target := fmtTarget
+      }
+    else
+      msgs := msgs.push m!"  [live] □{toString idx}: \{ {hypsMsg} } hole \{ {fmtTarget} }"
     idx := idx + 1
-  let summary := if deadCount > 0
-    then m!"Refinement state: UNREALIZABLE ({toString deadCount} dead obligation(s) out of {toString goals.length})"
-    else m!"Refinement state: {toString goals.length} open obligation(s), all appear live"
+  -- Summary
+  let summary := if deadCount != 0
+    then m!"UNREALIZABLE ({toString deadCount} dead obligation(s) out of {toString goals.length})"
+    else m!"{toString goals.length} open obligation(s), all appear live"
   msgs := #[summary] ++ msgs
+  -- Add conflicts to nogood database
+  if !conflicts.isEmpty then
+    nogoodDB.modify (· ++ conflicts)
+    let allNogoods ← nogoodDB.get
+    if allNogoods.size > conflicts.size then
+      msgs := msgs.push m!"  Nogood database now has {toString allNogoods.size} conflict(s)"
   if deadCount != 0 then
     logWarning (MessageData.joinSep msgs.toList "\n")
   else
@@ -133,15 +201,36 @@ elab "report_obligations" : tactic => do
     g.assign (← mkSorry tp (synthetic := true))
   setGoals []
 
+/-! ## `show_nogoods` command
+
+Display all accumulated conflicts in the nogood database.
+-/
+
+syntax "show_nogoods" : command
+
+elab_rules : command
+  | `(command| show_nogoods) => do
+    let db ← nogoodDB.get
+    if db.isEmpty then
+      logInfo m!"Nogood database is empty — no conflicts discovered yet."
+    else
+      let mut msgs : Array MessageData := #[]
+      msgs := msgs.push m!"Nogood database ({toString db.size} conflict(s)):"
+      for h : i in [:db.size] do
+        let c := db[i]
+        let conflictNames := c.hyps.map toString
+        let conflictMsg := MessageData.joinSep (conflictNames.toList.map (m!"{·}")) ", "
+        msgs := msgs.push m!"  N{toString i}: \{ {conflictMsg} } ⊢ {c.target} — from {c.methodName}"
+      logInfo (MessageData.joinSep msgs.toList "\n")
+
 /-! ## `prove_refine` command
 
 Like `prove_partial` but uses `report_obligations` instead of `report_and_sorry`,
-providing realizability analysis on unsolved goals.
+providing realizability analysis with conflict extraction.
 -/
 
 syntax "prove_refine" ident "by" tacticSeq : command
 
--- Reuse the extension accessor from Hole.lean
 private def _root_.Lean.SimplePersistentEnvExtension.getRefine [Inhabited σ]
     (ext : SimplePersistentEnvExtension α σ)
     [Monad m] [MonadEnv m] : m σ := do
